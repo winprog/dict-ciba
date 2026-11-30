@@ -62,7 +62,7 @@ def test_word_queries_and_results():
     assert llms == []
 
 
-def test_word_query_error_routes_to_on_error():
+def test_word_query_exception_falls_to_llm():
     c = SearchController()
     boom = RuntimeError("net")
     def failing(w):
@@ -73,7 +73,9 @@ def test_word_query_error_routes_to_on_error():
                       on_llm=lambda w: (llms.append(w), done.set()),
                       on_error=lambda e: (errors.append(e), done.set()))
     assert done.wait(2)
-    assert errors == [boom]
+    assert results == []
+    assert llms == ["abandon"]          # 限流/网络失败自动降级走 LLM
+    assert errors == []
 
 
 def test_long_text_direct_to_llm_without_query():

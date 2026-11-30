@@ -1,18 +1,55 @@
 """窗口自动贴合（可增可缩、尊重用户手动调整）纯逻辑回归测试。
 
-锁定两类判定纯函数的行为：
+锁定三类判定纯函数的行为：
 - _should_shrink_window：内容变矮时是否把窗口缩回（仅在用户未手动接管、
   窗口仍停留在自动贴合高度时缩回）
 - _resize_is_programmatic：<Configure> 尺寸是否由程序自身生成（初始显示 /
   show_window 重放置 / 自动贴合），避免把程序操作误判为用户手动接管
+- _resize_event_is_root：<Configure> 事件是否来自根窗口本身（root.bind
+  会经 bindtags 收到所有子控件事件，只认根窗口自身事件）
 """
 from dictionary_gui import (
     MIN_WINDOW_LINES,
     WINDOW_SIZE_TOLERANCE,
     _fit_min_window_height,
+    _resize_event_is_root,
     _resize_is_programmatic,
     _should_shrink_window,
 )
+
+
+class _FakeWidget:
+    """以 str() 返回 Tk 路径名的假控件（模拟 event.widget）。"""
+
+    def __init__(self, path):
+        self._path = path
+
+    def __str__(self):
+        return self._path
+
+
+class _FakeEvent:
+    """最小化 <Configure> 事件替身，只携带 widget。"""
+
+    def __init__(self, widget):
+        self.widget = widget
+
+
+def test_root_configure_event_is_root():
+    """根窗口自身事件（widget 路径与根一致）→ 属于根。"""
+    assert _resize_event_is_root(_FakeEvent(_FakeWidget(".")), ".") is True
+
+
+def test_child_widget_event_is_not_root():
+    """子控件事件（路径非 "."）→ 不属于根，必须忽略。"""
+    for path in (".!canvas", ".!scrollarea.!frame", ".!frame", ".!text"):
+        assert _resize_event_is_root(_FakeEvent(_FakeWidget(path)), ".") is False
+
+
+def test_configure_event_missing_widget_is_not_root():
+    """无 widget 属性（或 widget 为 None）→ 保守判非根，跳过。"""
+    assert _resize_event_is_root(_FakeEvent(None), ".") is False
+    assert _resize_event_is_root(object(), ".") is False
 
 
 def test_fit_min_window_height_respects_lines_floor():

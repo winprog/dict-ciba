@@ -28,7 +28,8 @@ class SearchController:
     def get(self, word, on_result, on_llm, on_error):
         """分流并调度查询。
 
-        - 单词：iciba 词典查询，成功 -> on_result(data)，失败 -> on_error(ex)
+        - 单词：iciba 词典查询，成功 -> on_result(data)；查询抛异常（限流/
+          网络/词库未命中）自动降级 -> on_llm(word)，保证失败也能翻译
         - 长文本：直接走 LLM -> on_llm(word)
         - 短语：先试 iciba，有效 -> on_result(data)，否则 -> on_llm(word)
 
@@ -47,8 +48,10 @@ class SearchController:
                 try:
                     data = self._query(word)
                     on_result(data)
-                except Exception as ex:
-                    on_error(ex)
+                except Exception:
+                    # iciba 查询失败（限流/网络/词库未命中）→ 自动降级到 LLM，
+                    # 与短语路径行为一致，避免只显示错误提示而无法翻译
+                    on_llm(word)
             threading.Thread(target=_query_word, daemon=True).start()
             return
 

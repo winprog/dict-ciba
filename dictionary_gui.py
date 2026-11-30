@@ -88,6 +88,26 @@ def _resize_is_programmatic(w, h, cur_w, cur_h, pending=None, tolerance=WINDOW_S
     return False
 
 
+def _resize_event_is_root(event, root_path):
+    """判断 <Configure> 事件是否来自根窗口本身。
+
+    root.bind("<Configure>") 会经 Tk 的 bindtags 收到所有后代子控件
+    （canvas、scrollable frame、气泡等）的尺寸变化事件；这些子控件在
+    初始化布局阶段的中间尺寸（如 767x1、121x44）会污染
+    current_window_width/height，并因与程序请求不符被误判为"用户手动
+    接管"而永久禁用自动贴合。因此只认事件自身的根窗口事件（widget 路径
+    与根一致），子控件事件必须忽略。
+
+    event:      Tk <Configure> 事件（event.widget 存在才可能有根路径）
+    root_path:  str(self.root)，根窗口路径名（通常为 "."）
+    """
+    try:
+        w = getattr(event, "widget", None)
+        return w is not None and str(w) == str(root_path)
+    except Exception:
+        return False
+
+
 class DictionaryApp:
     def __init__(self, root):
         self.root = root
@@ -600,6 +620,12 @@ class DictionaryApp:
     def _on_window_resize(self, event):
         """窗口尺寸变化时记录新尺寸，并区分自动贴合与用户手动接管。
 
+        只处理根窗口自身的事件：root.bind("<Configure>") 会经 bindtags
+        同时收到所有后代子控件的 <Configure>（布局中间尺寸与被撑开后的
+        尺寸），若不区分会把子控件尺寸写入 current_window_* 并误判为
+        "用户手动接管"，导致自动贴合被永久禁用、首次查词窗口被放到子控件
+        的极小尺寸。因此先过滤掉所有非根窗口事件。
+
         - 程序自身重放置（初始显示、show_window 重放置、_apply_window_height
           自动增高/缩回）触发的 <Configure>：尺寸与程序请求/记录一致，仅同步
           实际尺寸、并把 auto_fit_height 校准为 WM 实际报告值，不打断贴合；
@@ -609,6 +635,9 @@ class DictionaryApp:
           撑大窗口后短结果不回缩"修复的关键）。
         """
         if not (event and hasattr(event, 'width') and hasattr(event, 'height')):
+            return
+        if not _resize_event_is_root(event, self.root):
+            # 子控件 <Configure>（经 bindtags 冒泡上来的）与窗口尺寸无关，忽略
             return
         w, h = event.width, event.height
         if w <= 0 or h <= 0:
