@@ -67,6 +67,26 @@ def is_mouse_left_pressed():
         return False
 
 
+def is_keyboard_pressed():
+    """查询全局键盘当前是否有任意按键处于按下状态（XQueryKeymap）。
+
+    打字场景保护用：轮询瞬间若检测到按键被按下，说明用户正在键盘输入，
+    此时悬停取词的「模拟双击造选区」与「PRIMARY 被输入法/应用填充」都
+    不该被当成一次取词动作。轮询间隙也可能漏检连击，故由调用方配合
+    keyboard_guard_window 的短窗口记忆兜底。
+    """
+    if not _X11_AVAILABLE:
+        return False
+    try:
+        d = _xlib_display.Display()
+        keymap = d.query_keymap()  # 32 字节，256 键 × 1bit
+        d.close()
+        return any(keymap)
+    except Exception as e:
+        logger.debug(f"查询键盘状态失败: {e}")
+        return False
+
+
 def get_word_under_mouse():
     """获取鼠标位置和窗口信息"""
     window_name = ""
@@ -228,6 +248,35 @@ class WordCaptureService:
         self.stability_rounds = 2  # 连续几轮 PRIMARY 完全相同才触发（0.5s/轮）
         self._selection_candidate = None
         self._selection_candidate_rounds = 0
+        # 键盘活动保护：打字时手不动鼠标，悬停取词易把"静止视为悬停阅读"
+        # 而触发 get_word_at_position 的模拟双击造选区，还会把输入法/应用
+        # 填入 PRIMARY 的字符误当新选词。记录最近一次按键时间，在其后
+        # keyboard_guard_window 秒内让取词判定全部让路，避开这些干扰源。
+        self.keyboard_guard_window = 2.0  # 秒；最后一次按键后的保护时长
+        self._last_keyboard_activity = 0.0
+
+    def _keyboard_recently_active(self):
+        """键盘当前是否处于活动状态（含最后一次按键后的短窗口）。
+
+        每次查询前先刷新记忆时间；用「更新时间戳 + 窗口比较」兼顾
+        轮询间隙漏检连击的情况：只要守卫窗口内有任意一次检测到按键，
+        其后的轮次一律视为仍在打字，直到超过 keyboard_guard_window。
+        """
+        if is_keyboard_pressed():
+            self._last_keyboard_activity = time.time()
+        return time.time() - self._last_keyboard_activity < self.keyboard_guard_window
+
+    def _hover_typing_guard(self):
+        """打字期间悬停取词让路：返回 True 表示本轮悬停取词应跳过。
+
+        打字时鼠标静止不代表"悬停阅读"，此时调用 get_word_at_position
+        可能触发它对鼠标位置做模拟双击/Ctrl+C，真实点击会干扰正在输入
+        的控件（失焦/选中文字）。清零静止计数，避免打字结束后立刻弹。
+        """
+        if self._keyboard_recently_active():
+            self._mouse_stationary_count = 0
+            return True
+        return False
 
     def start(self):
         if self.running:
@@ -331,6 +380,13 @@ class WordCaptureService:
                 # 优先检查选中文本（用户主动操作）
                 selected = get_selected_text(self)
                 if selected and selected != self.last_word and not self.stopping:
+                    # 打字保护：正在键盘输入时，只靠 PRIMARY 的变化不足以
+                    # 断定是"用户主动选词"（输入法/应用可能临时把字符填入
+                    # PRIMARY）。此时让路，避免把打字误当取词。
+                    if self._keyboard_recently_active():
+                        self._reset_selection_candidate()
+                        time.sleep(self.poll_interval)
+                        continue
                     # 左键仍按住则视为正在拖选（仅 X11 下可靠；Wayland
                     # 原生窗口上该检测恒为 False，由下方跨轮稳定兜底）。
                     if is_mouse_left_pressed():
@@ -390,6 +446,12 @@ class WordCaptureService:
                 
                 # 检查鼠标位置变化（被动取词）- 仅在启用时执行
                 if self.enable_mouse_hover:
+                    # 打字保护：键盘输入时跳过悬停取词。打字时鼠标静止
+                    # 极容易被当成"悬停阅读"，进而触发 get_word_at_position
+                    # 的模拟双击/Ctrl+C 对输入框进行真实点击（干扰输入）。
+                    if self._hover_typing_guard():
+                        time.sleep(self.poll_interval)
+                        continue
                     mouse_info = get_word_under_mouse()
                     if mouse_info:
                         x, y, window_name = mouse_info
