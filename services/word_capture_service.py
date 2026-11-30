@@ -222,6 +222,12 @@ class WordCaptureService:
         self._mouse_stationary_count = 0
         self._user_copy_time = 0  # 记录用户复制操作的时间
         self._last_clipboard_check = 0  # 上次检查剪贴板的时间
+        # 跨轮稳定选区判定：Wayland 原生窗口（如 Foliate）上 X11 的
+        # XQueryPointer 拿不到按键状态，无法用"左键是否按住"防拖选中途触发，
+        # 改为要求选区文本在连续多个轮询周期内完全一致才认为是一次完整选择。
+        self.stability_rounds = 2  # 连续几轮 PRIMARY 完全相同才触发（0.5s/轮）
+        self._selection_candidate = None
+        self._selection_candidate_rounds = 0
 
     def start(self):
         if self.running:
@@ -274,6 +280,25 @@ class WordCaptureService:
         
         return text.strip()
     
+    def _reset_selection_candidate(self):
+        """清空跨轮稳定候选，重新累计稳定窗口。"""
+        self._selection_candidate = None
+        self._selection_candidate_rounds = 0
+
+    def _selection_is_stable(self, selected):
+        """跨轮稳定判定：选区文本须连续多轮保持一致才算稳定。
+
+        Wayland 原生窗口（Foliate 等）下 is_mouse_left_pressed 不可用，
+        只能靠"选区内容在连续多个轮询周期内都不变"来判断拖选已结束。
+        返回 True 表示该选区已稳定达到阈值，可安全触发。
+        """
+        if selected == self._selection_candidate:
+            self._selection_candidate_rounds += 1
+        else:
+            self._selection_candidate = selected
+            self._selection_candidate_rounds = 1
+        return self._selection_candidate_rounds >= self.stability_rounds
+    
     def set_callback(self, callback):
         self.callback = callback
 
@@ -306,17 +331,21 @@ class WordCaptureService:
                 # 优先检查选中文本（用户主动操作）
                 selected = get_selected_text(self)
                 if selected and selected != self.last_word and not self.stopping:
-                    # 鼠标左键抬起才判定选完：按住期间 PRIMARY 是中间态，
-                    # 可能在拖选长句/长文本，此时不触发，避免选到一半就翻译。
+                    # 左键仍按住则视为正在拖选（仅 X11 下可靠；Wayland
+                    # 原生窗口上该检测恒为 False，由下方跨轮稳定兜底）。
                     if is_mouse_left_pressed():
+                        self._reset_selection_candidate()
                         time.sleep(self.poll_interval)
                         continue
-                    # 左键已抬起，再读一次确认选区已定型
-                    stable = get_selected_text(self)
-                    if stable is None or stable != selected:
+                    # 跨轮稳定：选区须在连续多轮轮询周期内保持不变，才认定
+                    # 拖选已结束。毫秒级双读在拖选中途易拿到同一快照误判，
+                    # 拖选时 PRIMARY 跨 0.5s 轮次必然变化，天然不达标。
+                    if not self._selection_is_stable(selected):
+                        # 连续轮次仍不相等 → 拖选还在进行或选区继续变化，
+                        # 保持候选累计，等待实际稳定。
                         time.sleep(self.poll_interval)
                         continue
-                    selected = stable
+                    self._reset_selection_candidate()
 
                     # 更严格的重复检测：清理标点后比较
                     cleaned_selected = self._clean_word(selected)
@@ -354,6 +383,10 @@ class WordCaptureService:
                     # 处理选中文本后跳过鼠标悬停检查，避免冲突
                     time.sleep(self.poll_interval)
                     continue
+                else:
+                    # 无新选区（PRIMARY 为空或与已触发文本相同）：
+                    # 清空跨轮候选，避免上一次拖选的稳定计数残留到下一次。
+                    self._reset_selection_candidate()
                 
                 # 检查鼠标位置变化（被动取词）- 仅在启用时执行
                 if self.enable_mouse_hover:
