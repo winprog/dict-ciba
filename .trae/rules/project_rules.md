@@ -5,56 +5,43 @@
 
 ## 命令执行规范（必守）
 
-依赖 `env.sh` 环境变量、以及所有命令的发起方式，统一遵循以下三条。**不得省略、不得精简、不得因“节省步骤”而降级。**
+本规范为项目硬性要求，与 AGENTS.md「命令执行规范」同源。每次用 RunCommand 发起命令之前，必须对照下面的**命令模板**逐项核对，**模板命中才可发出**；不得省略、不得精简、不得因「节省步骤」而降级。
 
-### 1. 依赖 env.sh 的脚本：必须先 source
+### 命令模板（三查）
 
-凡需 `env.sh` 中环境变量（LLM_API_KEY / LLM_BASE_URL / LLM_MODEL）的脚本，执行前**必须**加载环境变量：
+1. **env.sh 检查** —— 命令依赖 `env.sh` 环境变量（LLM_API_KEY / LLM_BASE_URL / LLM_MODEL）？命中则命令串必须以 `source env.sh` 开头：
+   ```bash
+   bash -c 'source env.sh && python3 <script.py>'
+   ```
+2. **LLM 检查** —— 命令涉及 LLM API（调用慢、可能挂起）？命中则三条件齐备：`timeout` + `blocking=true` + `source env.sh`。
+   ```bash
+   bash -c 'source env.sh && timeout 60 python3 services/llm_client.py "你的prompt"'
+   ```
+3. **输出检查** —— 非 LLM 的命令一律 `blocking=false` 异步发出，随后**限时轮询**取输出；轮询不到就**重定向兜底**。
+   ```bash
+   bash -c 'source env.sh && python3 services/llm_client.py "你的prompt" > /tmp/llm_out.txt 2>&1'
+   ```
+
+### 判定：从不发出这份清单中的命令
+
+LLM 命令的字符串若**缺失 `source env.sh`** 或**缺失 `timeout`**，即不合规，一律不得发出：
 
 ```bash
-bash -c 'source env.sh && python3 <script.py>'
-```
-
-必须禁止直接执行 `python3 script.py`（会因缺少环境变量报错）。`env.sh` 位于仓库根目录。
-
-### 2. 涉及 LLM API 的命令：timeout + blocking=true + source env.sh
-
-LLM 调用天然慢（5–30 秒），且可能因网络波动无限挂起。执行时**三条件必须同时满足**：
-
-1. **加 `timeout`** —— 防止进程无限挂起
-2. **`blocking=true`** —— 不要用手动轮询等待，让工具自行监听进程退出信号
-3. **`source env.sh`** —— 见第 1 条
-
-**正确：**
-```bash
-bash -c 'source env.sh && timeout 60 python3 services/llm_client.py "你的prompt"'
-```
-
-**错误：**
-```bash
-# ❌ 没有 timeout，可能永久挂起
+# ❌ 没有 timeout，进程可能永远挂起
 python3 services/llm_client.py "你的prompt"
-# ❌ blocking=false + 长轮询，进程可能已退出仍在傻等
+
+# ❌ 用 blocking=false + 长轮询，进程可能早已退出但还在傻等
 RunCommand(blocking=false, wait_ms_before_check=20000, ...)
-# ❌ 忘了 source env.sh，因缺少 API Key 报错
+
+# ❌ 忘记 source env.sh，会因为缺少 API Key 报错
 bash -c 'timeout 60 python3 services/llm_client.py "你的prompt"'
 ```
 
-### 3. 命令输出获取：异步 + 限时轮询 + 重定向兜底
+### 场景分派
 
-原因：控制台命令的**结果输出有时会丢失**。因此统一做法：
-
-1. **异步执行** —— `RunCommand(blocking=false)` 启动，避免阻塞
-2. **限时轮询** —— 有限次数内用 `CheckCommandStatus` 取结果，不让轮询无限持续
-3. **重定向兜底** —— 输出始终取不到时，重定向到临时文件再读：
-
-```bash
-bash -c 'source env.sh && python3 services/llm_client.py "你的prompt" > /tmp/llm_out.txt 2>&1'
-```
-
-### 冲突裁量
-
-- 第 2 条（LLM：`blocking=true` + timeout）与第 3 条（通用：`blocking=false` 异步）针对不同场景：**慢且必须等结果的 LLM 调用**用第 2 条；**快速/长时程命令的输出获取**用第 3 条异步 + 限时轮询 + 重定向。两者不可混用降级。
+- **LLM API 调用**（慢且必须等结果）：`blocking=true` + `timeout` + `source env.sh`。
+- **快速/长时程命令**（输出获取）：`blocking=false` 异步 + 限时轮询 + 重定向兜底。
+- 两类场景互斥，**不可混用降级**。
 
 ## 本仓库相关
 
