@@ -94,3 +94,144 @@ class TestHoverTypingGuard:
         monkeypatch.setattr(svc, "_last_keyboard_activity", 0.0)
         assert svc._hover_typing_guard() is False
         assert svc._mouse_stationary_count == 4
+
+
+class TestPrimaryChangeGuard:
+    """PRIMARY 打字特征守卫（XQueryKeymap 在 Wayland 原生会话失效时的兜底）。"""
+
+    def test_below_threshold_no_guard(self, monkeypatch):
+        """滑窗内仅一次变更（真实双击选词特征）不注入键盘守卫。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        now = [1000.0]
+        monkeypatch.setattr(wcs.time, "time", lambda: now[0])
+        monkeypatch.setattr(wcs, "is_keyboard_pressed", lambda: False)
+        svc._record_primary_change()
+        assert svc._last_keyboard_activity == 0.0
+        assert svc._keyboard_recently_active() is False
+
+    def test_threshold_engages_guard(self, monkeypatch):
+        """连续两次变更（打字特征）→ 注入守卫窗口，让取词让路。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        now = [1000.0]
+        monkeypatch.setattr(wcs.time, "time", lambda: now[0])
+        monkeypatch.setattr(wcs, "is_keyboard_pressed", lambda: False)
+        svc._record_primary_change()  # 变更 1
+        svc._record_primary_change()  # 变更 2 → 达阈值
+        assert svc._last_keyboard_activity == 1000.0
+        assert svc._keyboard_recently_active() is True
+        # 守卫窗口内保持让路
+        now[0] += 1.0
+        assert svc._keyboard_recently_active() is True
+        # 超出守卫窗口后恢复
+        now[0] += 2.0
+        assert svc._keyboard_recently_active() is False
+
+    def test_window_prunes_stale_changes(self, monkeypatch):
+        """滑窗外的旧变更被清理，不参与频率统计。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        svc.primary_change_window = 3.0
+        now = [1000.0]
+        monkeypatch.setattr(wcs.time, "time", lambda: now[0])
+        svc._record_primary_change()  # t=1000
+        now[0] += 4.0                 # 超出滑窗
+        svc._record_primary_change()  # 旧变更被清除 → 仍只计 1 次
+        assert len(svc._primary_change_times) == 1
+        assert svc._last_keyboard_activity == 0.0
+
+    def test_close_changes_accumulate(self, monkeypatch):
+        """滑窗内多次变更累计并持续刷新守卫。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        svc.primary_change_window = 3.0
+        now = [1000.0]
+        monkeypatch.setattr(wcs.time, "time", lambda: now[0])
+        svc._record_primary_change()  # t=1000
+        now[0] += 0.5
+        svc._record_primary_change()  # t=1000.5 → 达阈值
+        now[0] += 0.5
+        svc._record_primary_change()  # t=1001 → 刷新守卫
+        assert svc._last_keyboard_activity == 1001.0
+
+
+class TestNoiseWordFilter:
+    """最小长度过滤：单字符几乎不可能是"主动选词"。"""
+
+    def test_single_char_is_noise(self):
+        svc = make_service()
+        assert svc._is_noise_word("w") is True
+        assert svc._is_noise_word("a") is True
+
+    def test_real_word_passes(self):
+        svc = make_service()
+        assert svc._is_noise_word("hello") is False
+        assert svc._is_noise_word("word!") is False  # 清理后 "word" 达标
+
+    def test_empty_not_noise(self):
+        """空值/空串走现有"无选区"分支，不算噪声词。"""
+        svc = make_service()
+        assert svc._is_noise_word(None) is False
+        assert svc._is_noise_word("") is False
+        assert svc._is_noise_word("?!") is True      # 清理后为空 < 2
+
+
+class TestMonitorLoopTypingSuppression:
+    """监控循环集成：Wayland 原生下 Chat 框打字不误取，真实选词不受影响。"""
+
+    def _run_loop(self, monkeypatch, svc, samples, times, clock):
+        """按样本序列驱动监控循环，返回回调触发记录 [(词, 触发时刻)]。"""
+        state = {"i": 0}
+
+        def fake_get_selected_text(instance=None):
+            i = state["i"]
+            state["i"] += 1
+            if i < len(samples):
+                clock["t"] = times[i]
+                return samples[i]
+            svc.running = False  # 样本耗尽 → 结束循环
+            return None
+
+        monkeypatch.setattr(wcs, "get_selected_text", fake_get_selected_text)
+        monkeypatch.setattr(wcs, "get_word_under_mouse", lambda: None)
+        monkeypatch.setattr(wcs, "is_keyboard_pressed", lambda: False)
+        monkeypatch.setattr(wcs, "is_mouse_left_pressed", lambda: False)
+        monkeypatch.setattr(wcs.time, "sleep", lambda s: None)
+        monkeypatch.setattr(wcs.time, "time", lambda: clock["t"])
+
+        calls = []
+        svc.set_callback(lambda w, *a: calls.append((w, clock["t"])))
+        svc.running = True  # _monitor_loop 以 running 为循环条件
+        svc._monitor_loop()
+        return calls
+
+    def test_loop_ignores_stable_single_char(self, monkeypatch):
+        """Chat 框敲出的单字符 'w' 即使稳定多轮也绝不触发。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        svc.stability_rounds = 2
+        samples = [None, "w", "w", "w", "w", "w"]
+        times = [1000.0, 1000.5, 1001.0, 1001.5, 1002.0, 1002.5]
+        calls = self._run_loop(monkeypatch, svc, samples, times, {"t": 1000.0})
+        assert calls == []
+
+    def test_loop_delays_typed_word_until_quiet(self, monkeypatch):
+        """打字期不触发；停止打字并过守卫窗口+稳定判定后才捕获。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        svc.stability_rounds = 2
+        samples = [None,
+                   "h", "he", "hel", "hell", "hello",
+                   "hello", "hello", "hello", "hello", "hello", "hello", "hello"]
+        times = [1000.0,
+                 1000.5, 1001.0, 1001.5, 1002.0, 1002.5,
+                 1003.0, 1003.5, 1004.0, 1004.5, 1005.0, 1005.5, 1006.0]
+        calls = self._run_loop(monkeypatch, svc, samples, times, {"t": 1000.0})
+        # 最后变更 t=1002.5，守卫至 1004.5 结束，再加 2 轮稳定(1s) → 最早触发 1005.0
+        assert calls, "停止打字后的稳定词仍应最终被捕获"
+        assert calls[0][0] == "hello"
+        assert calls[0][1] >= 1005.0
+
+    def test_loop_captures_real_selection_promptly(self, monkeypatch):
+        """真实双击选词（单次变更后稳定）仍按原有节奏快速触发。"""
+        svc = make_service(keyboard_guard_window=2.0)
+        svc.stability_rounds = 2
+        samples = [None, "hello", "hello", "hello", "hello"]
+        times = [1000.0, 1000.5, 1001.0, 1001.5, 1002.0]
+        calls = self._run_loop(monkeypatch, svc, samples, times, {"t": 1000.0})
+        assert calls == [("hello", 1001.0)]

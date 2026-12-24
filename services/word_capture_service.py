@@ -254,6 +254,19 @@ class WordCaptureService:
         # keyboard_guard_window 秒内让取词判定全部让路，避开这些干扰源。
         self.keyboard_guard_window = 2.0  # 秒；最后一次按键后的保护时长
         self._last_keyboard_activity = 0.0
+        # PRIMARY 打字特征守卫：X11 XQueryKeymap 在 Wayland 原生会话（如
+        # --ozone-platform=wayland 的 VS Code）里恒返回 False，is_keyboard_pressed
+        # 形同虚设。改用 PRIMARY 本身的行为特征兜底——输入框/输入法打字会让
+        # PRIMARY 内容逐字符重写（高频变化），真实"双击选词"只在选中瞬间变化
+        # 一次。滑窗内变更频率达到阈值即视为正在打字，注入 keyboard_guard_window
+        # 窗口让取词判定全部让路。
+        self.primary_change_window = 3.0   # 秒；统计 PRIMARY 变更频率的滑窗
+        self.primary_change_threshold = 2  # 滑窗内变更次数达到该值判定为打字
+        self._primary_change_times = []    # 滑窗内的 PRIMARY 变更时间戳
+        self._last_primary_sample = None   # 上一轮 PRIMARY 采样值，用于检测变化
+        # 最小取词长度：输入框敲出的单字符（如 "w"）几乎不可能是"主动选词"，
+        # 直接过滤，避免经跨轮稳定后误触发翻译。
+        self.min_word_length = 2
 
     def _keyboard_recently_active(self):
         """键盘当前是否处于活动状态（含最后一次按键后的短窗口）。
@@ -277,6 +290,32 @@ class WordCaptureService:
             self._mouse_stationary_count = 0
             return True
         return False
+
+    def _record_primary_change(self):
+        """记录一次 PRIMARY 内容变化，滑窗内频率达到阈值即判定正在打字。
+
+        Wayland 原生会话下 is_keyboard_pressed 恒为 False，键盘保护失效，
+        改为观察 PRIMARY 本身的行为特征：输入框/输入法打字会让 PRIMARY 内容
+        逐字符重写（高频变化），真实"双击选词"只在选中瞬间变化一次。判定打字
+        后更新 _last_keyboard_activity，使 _keyboard_recently_active 在
+        keyboard_guard_window 秒内让所有取词判定让路。
+        """
+        now = time.time()
+        self._primary_change_times.append(now)
+        cutoff = now - self.primary_change_window
+        while self._primary_change_times and self._primary_change_times[0] < cutoff:
+            self._primary_change_times.pop(0)
+        if len(self._primary_change_times) >= self.primary_change_threshold:
+            self._last_keyboard_activity = now
+
+    def _is_noise_word(self, selected):
+        """选区是否为应忽略的噪声词（返回 True 表示跳过）。
+
+        单字符（如输入框敲出的 "w"）几乎不可能是"主动选词"，在跨轮稳定
+        判定之前直接拦截。
+        """
+        cleaned = self._clean_word(selected)
+        return bool(selected) and len(cleaned) < self.min_word_length
 
     def start(self):
         if self.running:
@@ -359,6 +398,7 @@ class WordCaptureService:
         # 启动基准：PRIMARY 是持久的，先读当前值当作上次词，
         # 避免遗留的旧选中被误判为「新词」而在刚启动就触发翻译。
         _baseline = get_selected_text(self)
+        self._last_primary_sample = _baseline
         if _baseline:
             self.last_word = _baseline
             self.last_captured_word = _baseline
@@ -379,6 +419,17 @@ class WordCaptureService:
                 
                 # 优先检查选中文本（用户主动操作）
                 selected = get_selected_text(self)
+                # PRIMARY 逐轮采样：内容相对上一轮不同即记录一次变更。
+                # 输入框/输入法打字会连续改写 PRIMARY（打字特征），由
+                # _record_primary_change 在滑窗频率达标后注入键盘守卫窗口，
+                # 兜底 Wayland 原生会话下 XQueryKeymap 失效的问题。
+                if selected is not None:
+                    if selected != self._last_primary_sample:
+                        self._record_primary_change()
+                    self._last_primary_sample = selected
+                else:
+                    self._last_primary_sample = None
+
                 if selected and selected != self.last_word and not self.stopping:
                     # 打字保护：正在键盘输入时，只靠 PRIMARY 的变化不足以
                     # 断定是"用户主动选词"（输入法/应用可能临时把字符填入
@@ -391,6 +442,15 @@ class WordCaptureService:
                     # 原生窗口上该检测恒为 False，由下方跨轮稳定兜底）。
                     if is_mouse_left_pressed():
                         self._reset_selection_candidate()
+                        time.sleep(self.poll_interval)
+                        continue
+                    # 最小长度过滤：单字符（输入框敲出的 "w" 等）几乎不可能
+                    # 是"主动选词"，无需等待跨轮稳定即可判定为噪声跳过，并
+                    # 记入 last_word 防止同值在后续轮次反复走完整判定。
+                    if self._is_noise_word(selected):
+                        self.last_word = selected
+                        self.last_captured_word = selected
+                        logger.debug(f"过滤过短选区 len={len(selected)}: {selected!r}")
                         time.sleep(self.poll_interval)
                         continue
                     # 跨轮稳定：选区须在连续多轮轮询周期内保持不变，才认定
@@ -470,6 +530,13 @@ class WordCaptureService:
                             selected = get_word_at_position(x, y)
                             
                             if selected and selected != self.last_word and not self.stopping:
+                                # 最小长度过滤：模拟双击可能拿到单字符噪声，
+                                # 与主动选词分支一致，直接跳过。
+                                if self._is_noise_word(selected):
+                                    self.last_word = selected
+                                    self.last_captured_word = selected
+                                    time.sleep(self.poll_interval)
+                                    continue
                                 # 清理标点后比较
                                 cleaned_selected = self._clean_word(selected)
                                 cleaned_last = self._clean_word(self.last_captured_word)
