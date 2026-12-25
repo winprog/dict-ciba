@@ -276,11 +276,13 @@ class WordCaptureService:
         # 直接过滤，避免经跨轮稳定后误触发翻译。
         self.min_word_length = 2
         # 窗口黑名单拦截（「窗口标记」方案）：命中黑名单的活动窗口内不取词。
-        # 查询活动窗口走子进程（系统 python3 + at-spi），为降低反复开销，
-        # 缓存最近一次活动窗口身份；窗口未变化时复用结果，避免频繁起子进程。
+        # at-spi 查询必须起系统 python3 子进程（.venv 无 gi 绑定），耗时可达
+        # 数百毫秒，绝不允许出现在取词热路径上——否则每次选词都会卡住弹窗。
+        # 因此窗口身份由后台守护线程周期预取，主循环只读内存缓存。
         self._blocklist = window_blocklist.get_blocklist() if window_blocklist else None
-        self._blocklist_win_cache = None  # (app, title, blocked, ts)
-        self._blocklist_cache_ttl = 3.0   # 秒；活动窗口身份缓存有效时长
+        self._blocklist_win_cache = None  # (app, title, blocked, ts) 由后台线程写入
+        self._blocklist_probe_interval = 2.0  # 秒；后台线程探测周期
+        self._blocklist_stale_ttl = 8.0       # 秒；缓存超过该时龄即视为失效并放行
         # at-spi 查询失败/无活动窗口时是否放行：宁可漏拦截也不阻断正常取词。
         self.blocklist_check_timeout = 5.0
 
@@ -333,27 +335,24 @@ class WordCaptureService:
         cleaned = self._clean_word(selected)
         return bool(selected) and len(cleaned) < self.min_word_length
 
-    def _window_blocked(self):
-        """当前活动窗口是否被用户标记为「禁止取词」。
+    def _blocklist_probe_once(self):
+        """执行一次窗口身份探测并刷新缓存。
 
-        命中黑名单返回 True。实现要点：
-        - 通过 at-spi（子进程）查询当前活动窗口的应用名/标题；
-        - 短时缓存活动窗口身份，窗口未切换就不重复起子进程；
-        - 查询失败、无活动窗口、本模块不可用时视为未命中（放行），
-          确保窗口识别故障不会阻断正常取词。
+        供后台线程（_blocklist_probe_loop）与测试直接调用。查询失败、
+        无活动窗口、黑名单不可用时写入"未阻止"结果（放行），确保
+        查询故障不阻断正常取词。
         """
         if not self._blocklist:
+            self._blocklist_win_cache = (None, None, False, time.time())
             return False
-        now = time.time()
-        cached = self._blocklist_win_cache
-        if cached and now - cached[3] < self._blocklist_cache_ttl:
-            return cached[2]
         try:
-            win = window_blocklist.get_active_window(timeout=self.blocklist_check_timeout)
+            win = window_blocklist.get_active_window(
+                timeout=self.blocklist_check_timeout)
         except Exception:
             win = None
+        now = time.time()
         if not win:
-            # 查不到活动窗口：缓存"未阻止"短时结果，避免轮询内反复起子进程
+            # 查不到活动窗口：写入"未阻止"，避免旧缓存长期残留
             self._blocklist_win_cache = (None, None, False, now)
             return False
         app = win.get("app") or ""
@@ -366,6 +365,43 @@ class WordCaptureService:
         if blocked:
             logger.debug(f"窗口黑名单拦截: app={app!r} title={title!r}")
         return blocked
+
+    def _blocklist_probe_loop(self):
+        """后台守护线程：周期性探测活动窗口身份，刷新黑名单缓存。
+
+        取词主循环的热路径上绝不调用 at-spi 子进程——窗口身份查询由
+        本线程每 _blocklist_probe_interval 秒预取一次，写入内存缓存。
+        守护线程不阻塞取词；切换窗口后最多延迟一个探测周期才生效，
+        黑名单只负责"不该取词的窗口"，这点延迟代价完全可接受。
+        """
+        if not self._blocklist:
+            return
+        while self.running:
+            try:
+                self._blocklist_probe_once()
+            except Exception:
+                logger.debug("窗口黑名单探测异常", exc_info=True)
+            time.sleep(self._blocklist_probe_interval)
+
+    def _window_blocked(self):
+        """当前活动窗口是否被用户标记为「禁止取词」。
+
+        只读后台线程缓存的内存结果，**绝不**在取词热路径上起 at-spi
+        子进程（每次 Python 启动+gi 导入可能耗时数百毫秒，会拖慢弹窗）。
+        实现要点：
+        - 窗口身份由后台线程周期预取并写入 _blocklist_win_cache；
+        - 缓存缺失/过于陈旧视为未命中（放行），确保查询故障或
+          后台线程未就绪也不阻断正常取词。
+        """
+        if not self._blocklist:
+            return False
+        cached = self._blocklist_win_cache
+        if not cached:
+            return False
+        now = time.time()
+        if now - cached[3] >= self._blocklist_stale_ttl:
+            return False
+        return cached[2]
 
     def start(self):
         if self.running:
@@ -388,6 +424,11 @@ class WordCaptureService:
         self.running = True
         thread = threading.Thread(target=self._monitor_loop, daemon=True)
         thread.start()
+        # 窗口黑名单后台预取线程：窗口身份探测与取词热路径解耦，
+        # 守护线程随服务停止而退出，不额外管理生命周期。
+        if self._blocklist:
+            threading.Thread(
+                target=self._blocklist_probe_loop, daemon=True).start()
         logger.info(f"单词捕获服务已启动 (PID: {os.getpid()})")
 
     def stop(self):
