@@ -64,6 +64,14 @@ class MainView:
                                        font=FONTS["caption"])
         self.hover_check.pack(side=LEFT, padx=PAD["pad_md"])
 
+        # 窗口取词黑名单（「窗口标记」方案）：打开配置弹窗，
+        # 标记应用/窗口后，取词服务在该窗口内不再触发取词。
+        self.blocklist_btn = Button(self.top, text="窗口标记",
+                                    bg=COLORS["neutral_bg"],
+                                    fg=COLORS["text_secondary"],
+                                    font=FONTS["caption"])
+        self.blocklist_btn.pack(side=LEFT, padx=(0, PAD["pad_md"]))
+
         # 置顶按钮（右侧）
         self.window_btn = Button(self.top, text="置顶显示",
                                  bg=COLORS["neutral_bg"], fg=COLORS["text_secondary"],
@@ -100,11 +108,12 @@ class MainView:
         """把业务回调绑定到各控件。
 
         actions 期望键：
-          toggle_capture / toggle_hover / toggle_topmost / hide /
-          search / search_llm
+          toggle_capture / toggle_hover / open_blocklist / toggle_topmost /
+          hide / search / search_llm
         """
         self.capture_btn.config(command=actions["toggle_capture"])
         self.hover_check.config(command=actions["toggle_hover"])
+        self.blocklist_btn.config(command=actions["open_blocklist"])
         self.window_btn.config(command=actions["toggle_topmost"])
         self.hide_btn.config(command=actions["hide"])
         self.btn.config(command=actions["search"])

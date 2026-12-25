@@ -196,6 +196,7 @@ class DictionaryApp:
         self.view.bind_actions({
             "toggle_capture": self.toggle_capture_mode,
             "toggle_hover": self.toggle_hover_capture,
+            "open_blocklist": self.open_blocklist,
             "toggle_topmost": self.toggle_window_topmost,
             "hide": self.hide_window,
             "search": self.search,
@@ -251,6 +252,12 @@ class DictionaryApp:
         self._register_shortcuts()
         # P3-5 初始焦点落到输入框
         self.view.focus_input()
+
+    def open_blocklist(self):
+        """打开「窗口标记」（取词黑名单）配置弹窗。"""
+        # 延迟导入：弹窗视图在启动时未使用，且依赖 wb 子进程能力不阻塞主流程
+        from ui.window_blocklist_view import BlocklistDialog
+        self._blocklist_dialog = BlocklistDialog(master=self.root)
 
     def toggle_hover_capture(self):
         """切换鼠标悬停取词设置"""

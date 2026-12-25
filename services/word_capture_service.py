@@ -15,6 +15,14 @@ try:
 except Exception:
     _X11_AVAILABLE = False
 
+# 窗口黑名单（「窗口标记」方案）：禁止指定应用/窗口取词。
+# .venv 无 gi 绑定，黑名单模块以子进程方式跑系统 python3 查询 at-spi，
+# 正常 Take 取词流程下模块级导入与首次查询都不应失败。
+try:
+    from services import window_blocklist
+except Exception:
+    window_blocklist = None
+
 CACHE_DIR = Path.home() / ".cache" / "word-capture"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 LAST_WORD_FILE = CACHE_DIR / "last_word.txt"
@@ -267,6 +275,14 @@ class WordCaptureService:
         # 最小取词长度：输入框敲出的单字符（如 "w"）几乎不可能是"主动选词"，
         # 直接过滤，避免经跨轮稳定后误触发翻译。
         self.min_word_length = 2
+        # 窗口黑名单拦截（「窗口标记」方案）：命中黑名单的活动窗口内不取词。
+        # 查询活动窗口走子进程（系统 python3 + at-spi），为降低反复开销，
+        # 缓存最近一次活动窗口身份；窗口未变化时复用结果，避免频繁起子进程。
+        self._blocklist = window_blocklist.get_blocklist() if window_blocklist else None
+        self._blocklist_win_cache = None  # (app, title, blocked, ts)
+        self._blocklist_cache_ttl = 3.0   # 秒；活动窗口身份缓存有效时长
+        # at-spi 查询失败/无活动窗口时是否放行：宁可漏拦截也不阻断正常取词。
+        self.blocklist_check_timeout = 5.0
 
     def _keyboard_recently_active(self):
         """键盘当前是否处于活动状态（含最后一次按键后的短窗口）。
@@ -316,6 +332,40 @@ class WordCaptureService:
         """
         cleaned = self._clean_word(selected)
         return bool(selected) and len(cleaned) < self.min_word_length
+
+    def _window_blocked(self):
+        """当前活动窗口是否被用户标记为「禁止取词」。
+
+        命中黑名单返回 True。实现要点：
+        - 通过 at-spi（子进程）查询当前活动窗口的应用名/标题；
+        - 短时缓存活动窗口身份，窗口未切换就不重复起子进程；
+        - 查询失败、无活动窗口、本模块不可用时视为未命中（放行），
+          确保窗口识别故障不会阻断正常取词。
+        """
+        if not self._blocklist:
+            return False
+        now = time.time()
+        cached = self._blocklist_win_cache
+        if cached and now - cached[3] < self._blocklist_cache_ttl:
+            return cached[2]
+        try:
+            win = window_blocklist.get_active_window(timeout=self.blocklist_check_timeout)
+        except Exception:
+            win = None
+        if not win:
+            # 查不到活动窗口：缓存"未阻止"短时结果，避免轮询内反复起子进程
+            self._blocklist_win_cache = (None, None, False, now)
+            return False
+        app = win.get("app") or ""
+        title = win.get("title") or ""
+        try:
+            blocked = bool(self._blocklist.is_blocked(app, title))
+        except Exception:
+            blocked = False
+        self._blocklist_win_cache = (app, title, blocked, now)
+        if blocked:
+            logger.debug(f"窗口黑名单拦截: app={app!r} title={title!r}")
+        return blocked
 
     def start(self):
         if self.running:
@@ -469,6 +519,17 @@ class WordCaptureService:
                     if cleaned_selected and cleaned_selected == cleaned_last:
                         time.sleep(self.poll_interval)
                         continue
+
+                    # 窗口黑名单拦截：选区已稳定且非重复，即将触发取词。
+                    # 「窗口标记」方案——用户标记过的应用/窗口（如 VS Code
+                    # 的 Trae Chat 对话框）内的任何选中都禁止取词。这是对
+                    # 打字频率守卫的确定性兜底：输入框把字符填入 PRIMARY 时
+                    # 可能躲过频率判定，但活动窗口本身在黑名单里就必然命中。
+                    if self._window_blocked():
+                        self.last_word = selected
+                        self.last_captured_word = selected
+                        time.sleep(self.poll_interval)
+                        continue
                     
                     # 更新状态并触发回调
                     self.last_word = selected
@@ -526,6 +587,16 @@ class WordCaptureService:
                         
                         # 如果鼠标静止时间超过阈值，尝试获取单词
                         if self._mouse_stationary_count >= self.mouse_check_interval:
+                            # 窗口黑名单拦截：用户标记过的应用/窗口内禁止
+                            # 悬停取词。必须抢在 get_word_at_position 之前，
+                            # 否则它会对该窗口做模拟双击/Ctrl+C 的真实点击，
+                            # 直接干扰用户视线内的窗口（如 Trae Chat 输入框）。
+                            if self._window_blocked():
+                                self._mouse_stationary_count = 0
+                                self.last_word = "(blocked)"
+                                self.last_captured_word = "(blocked)"
+                                time.sleep(self.poll_interval)
+                                continue
                             # 使用安全的PRIMARY选择获取单词
                             selected = get_word_at_position(x, y)
                             

@@ -195,6 +195,9 @@ class TestMonitorLoopTypingSuppression:
         monkeypatch.setattr(wcs, "is_mouse_left_pressed", lambda: False)
         monkeypatch.setattr(wcs.time, "sleep", lambda s: None)
         monkeypatch.setattr(wcs.time, "time", lambda: clock["t"])
+        # 本组测试聚焦打字守卫，不验证窗口黑名单：打桩为放行，
+        # 避免宿主机当前活动窗口（如黑名单内的 VS Code）干扰模拟。
+        monkeypatch.setattr(svc, "_window_blocked", lambda: False)
 
         calls = []
         svc.set_callback(lambda w, *a: calls.append((w, clock["t"])))
